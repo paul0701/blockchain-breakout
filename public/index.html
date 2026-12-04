@@ -187,6 +187,12 @@ h2{font-weight:900;font-size:clamp(2.2rem,10vw,3.2rem);text-transform:uppercase;
       <label class="field" for="emailIn">Email (optional)<input id="emailIn" type="email" inputmode="email" maxlength="254" autocomplete="email" autocapitalize="off" spellcheck="false" placeholder="Only used if you forget your PIN"></label>
       <p class="quip" id="emailNote">Save an email and you can get a code to reset your PIN if you ever forget it, so you never lose your name or your best score. It is never shown on the leaderboard.</p>
       <p class="err" id="nameErr" role="alert"></p>
+      <div id="linkBox" hidden>
+        <p class="quip" id="linkNote">You are signed in to your Blockchain Breakout record. This name is also used by an Agnostic Games account with a different PIN. If that account is yours too, enter its PIN to link the two, and your scores join the shared leaderboard.</p>
+        <label class="field" for="linkPin" style="margin-top:.6rem">Agnostic Games account PIN<input id="linkPin" type="password" inputmode="numeric" maxlength="6" autocomplete="off"></label>
+        <p class="err" id="linkErr" role="alert"></p>
+        <button id="linkBtn" class="ghostbtn sm">Link my accounts</button>
+      </div>
       <div class="btnrow">
         <button id="nameSave" class="cta">Save</button>
         <button id="nameCancel" class="ghostbtn">Cancel</button>
@@ -2302,21 +2308,43 @@ async function bbMigratePin(){
   try {
     const r = await cFetch('/api/auth/login', { body:{ username:LB.name, pin } });
     if (r.ok && r.data && r.data.token){ _auth = r.data.token; saveId(); }
+    else if (isConflict(r)){ setLegacy(LB.name); LB.pin = pin; try { localStorage.removeItem('bb_pin'); } catch (e) {} }
     else if (r.status === 401 || r.status === 403 || r.status === 404){ try { localStorage.removeItem('bb_pin'); } catch (e) {} }
   } catch (e) {}   // offline or the service is down: leave it and try again next visit
 }
 function bbWeekId(){ var d=new Date(),t=new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate())); var day=t.getUTCDay()||7; t.setUTCDate(t.getUTCDate()+4-day); var y0=new Date(Date.UTC(t.getUTCFullYear(),0,1)); return t.getUTCFullYear()+'-W'+String(Math.ceil(((t-y0)/864e5+1)/7)).padStart(2,'0'); }
+// A player from before the move whose name is held on the shared service by an account with a different PIN keeps
+// playing on this game's own record (the old endpoint), until they link the two with both PINs. Their PIN is held in
+// memory only (never saved), so after a reload they enter it again once.
+let _legacy = null; // the name being played on the old record
+try { _legacy = localStorage.getItem('bb_legacy') || null; } catch (e) {}
+const onOld = (name) => !!_legacy && !!name && String(name).trim().replace(/\s+/g, ' ').toLowerCase() === _legacy.toLowerCase();
+function setLegacy(name){ _legacy = name; try { if (name) localStorage.setItem('bb_legacy', name); else localStorage.removeItem('bb_legacy'); } catch (e) {} }
+async function oldApi(body){ const r = await fetch('/api/leaderboard', { method:'POST', headers:{ 'content-type':'application/json' }, body:JSON.stringify(body) }); let data=null; try{ data=await r.json(); }catch(e){} return { ok:r.ok, status:r.status, data }; }
+const isConflict = (r) => r && r.status === 409 && r.data && r.data.legacy_conflict && (r.data.legacy_conflict.games || []).includes(GAME);
 async function cFetch(path, opts){ opts=opts||{}; const headers={'content-type':'application/json'}; if(opts.auth&&_auth)headers['authorization']='Bearer '+_auth; const r=await fetch(CENTRAL+path,{method:'POST',headers,body:JSON.stringify(opts.body||{})}); let data=null; try{data=await r.json();}catch(e){} return {ok:r.ok,status:r.status,data}; }
 async function cAuth(name, pin){ if(_auth)return true; if(!name||!pin)return false; const r=await cFetch('/api/auth/login',{body:{username:name,pin}}); if(r.ok&&r.data&&r.data.token){_auth=r.data.token;return true;} return false; }
 // Old action protocol, routed to the shared accounts service, so the rest of
 // the module and its UI are unchanged.
 async function api(body){
   const a = body && body.action;
-  if (a === 'start') return { ok:true, status:200, data:{ token:'central' } };
+  if (a === 'start') return onOld(LB.name) ? oldApi({ action:'start' }) : { ok:true, status:200, data:{ token:'central' } };
+  if (a === 'submit' && onOld(body.name)){
+    if (!LB.pin) return { ok:false, status:401, data:{ message:'Tap your name and enter your PIN again to post this score.' } };
+    return oldApi({ ...body, pin:LB.pin });
+  }
+  if ((a === 'forgot' || a === 'reset') && onOld(body.name)) return oldApi(body);
   if (a === 'claim'){
     let r = await cFetch('/api/auth/register', { body:{ username:body.name, pin:body.pin, email:body.email||'' } });
     if (!(r.ok && r.data && r.data.token) && r.status === 409) r = await cFetch('/api/auth/login', { body:{ username:body.name, pin:body.pin } });
+    if (isConflict(r)){
+      const o = await oldApi({ action:'claim', name:body.name, pin:body.pin, email:body.email||'' });
+      if (!(o.ok && o.data)) return o;
+      setLegacy(o.data.name || body.name); LB.pin = body.pin; _auth = null; try { localStorage.removeItem('bb_token'); } catch (e) {}
+      return { ok:true, status:200, data:{ name:o.data.name, email:o.data.email||'', best:Number(o.data.best)||0, legacy:true } };
+    }
     if (!(r.ok && r.data && r.data.token)) return { ok:false, status:r.status, data:{ message:(r.data&&r.data.detail)||'Could not sign in.' } };
+    setLegacy(null); LB.pin = '';
     _auth = r.data.token; const g = (r.data.games||{})[GAME]||{};
     return { ok:true, status:200, data:{ name:r.data.username, email:r.data.email||'', best:Number(g.best)||0 } };
   }
@@ -2386,6 +2414,7 @@ const back = () => { showOverlay(LB.from === 'over' ? 'over' : 'title'); };
 
 function openName(){
   $('nameIn').value = LB.name; $('pinIn').value = ''; $('emailIn').value = ''; $('nameErr').textContent = '';
+  showLink(onOld(LB.name) && !!LB.pin);
   $('emailIn').placeholder = LB.email ? 'Saved: ' + LB.email + ' (type to change)' : 'Only used if you forget your PIN';
   showOverlay('name'); $('nameIn').focus();
 }
@@ -2404,6 +2433,7 @@ async function saveName(){
     if (r.ok && r.data){
       LB.name = r.data.name || name; LB.email = r.data.email || ''; saveId(); updateWho(); syncBest(r.data.best);
       err.textContent = '';
+      if (r.data.legacy){ showLink(true); if (LB.pending) submitPending(); $('nameSave').disabled = false; return; }
       back();
       if (LB.pending) submitPending();
     } else {
@@ -2414,6 +2444,27 @@ async function saveName(){
   }
   $('nameSave').disabled = false;
 }
+
+function showLink(on){
+  $('linkBox').hidden = !on; $('linkPin').value = ''; $('linkErr').textContent = '';
+  $('nameCancel').textContent = on ? 'Done' : 'Cancel';
+}
+async function linkAccounts(){
+  const pin = $('linkPin').value.trim(), err = $('linkErr');
+  if (!/^\d{6}$/.test(pin)){ err.textContent = 'PIN must be 6 digits.'; return; }
+  if (!LB.pin){ err.textContent = 'Enter your Blockchain Breakout PIN above and tap Save first.'; return; }
+  err.textContent = 'Linking…'; $('linkBtn').disabled = true;
+  try {
+    const r = await cFetch('/api/auth/link-legacy', { body:{ username:LB.name, pin, legacy_pin:LB.pin, game:GAME } });
+    if (r.ok && r.data && r.data.token){
+      _auth = r.data.token; setLegacy(null); LB.pin = ''; saveId();
+      syncBest(Number(((r.data.games||{})[GAME]||{}).best)||0);
+      showLink(false); $('nameErr').textContent = 'Linked. Sign in from now on with your Agnostic Games PIN.';
+    } else err.textContent = (r.data && r.data.detail) || 'Could not link the accounts.';
+  } catch (e) { err.textContent = 'Cannot reach the leaderboard right now. Try again when you are online.'; }
+  $('linkBtn').disabled = false;
+}
+$('linkBtn').addEventListener('click', linkAccounts);
 
 function renderBoard(entries){
   const list = $('boardList'); list.replaceChildren();
