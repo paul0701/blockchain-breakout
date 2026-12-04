@@ -32,7 +32,7 @@ Dragging only the `public` folder into Netlify will deploy the game but not the 
 ## Test locally
 
 ```
-npm test                       # leaderboard logic, 19 tests
+npm test                       # leaderboard logic (19 tests) and PIN security (11 tests)
 node test/dev-server.mjs       # http://localhost:8788 with the real leaderboard code, in memory
 ```
 
@@ -41,7 +41,8 @@ node test/dev-server.mjs       # http://localhost:8788 with the real leaderboard
 * A run starts by asking the server for a signed token. A score is only accepted with a valid token, and the
   claimed run time cannot be longer than the real time since the token was issued.
 * Distance, fragments and bonus points must be plausible for the run time, using the game's own speed limits.
-* Names are protected by a 4 to 8 digit PIN (stored as a salted hash). Submissions are rate limited per player
+* Names are protected by a 6 digit PIN, stored as a salted scrypt hash (older SHA-256 hashes are upgraded at the
+  player's next sign-in). Five wrong PINs lock the name for 15 minutes. Submissions are rate limited per player
   and per IP.
 * It cannot stop a determined cheater who replays the game logic, but it stops casual console edits and
   made-up scores.
